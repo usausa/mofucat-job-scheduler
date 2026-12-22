@@ -583,6 +583,181 @@ public sealed class JobSchedulerTests
     }
 
     [Fact]
+    public async Task StopAsyncWhenPreviousStopTimedOutThenWaitsForJobToComplete()
+    {
+        // Arrange
+        using var cancellationTokenSource = CreateCancellationTokenSource();
+        var timeProvider = new ManualTimeProvider(new DateTimeOffset(2026, 4, 26, 10, 7, 5, TimeSpan.Zero));
+#pragma warning disable CA2007
+        await using var scheduler = new JobScheduler(timeProvider);
+#pragma warning restore CA2007
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var job = new GateJob(_ => new ValueTask(gate.Task));
+        scheduler.AddJob("*/10 * * * * *", job, "sample");
+        await scheduler.StartAsync();
+
+        await timeProvider.AdvanceAsync(TimeSpan.FromSeconds(5), cancellationTokenSource.Token);
+        await job.Started.WaitAsync(cancellationTokenSource.Token);
+
+        using var stopCancellation = new CancellationTokenSource();
+        await stopCancellation.CancelAsync();
+
+        // Act & Assert
+        Assert.False(await scheduler.StopAsync(stopCancellation.Token));
+        Assert.False(await scheduler.StopAsync(stopCancellation.Token));
+
+        var stopTask = scheduler.StopAsync(cancellationTokenSource.Token);
+        await Task.Delay(200, cancellationTokenSource.Token);
+        Assert.False(stopTask.IsCompleted);
+
+        gate.SetResult();
+        Assert.True(await stopTask.ConfigureAwait(true));
+        Assert.True(job.Completed.IsCompleted);
+    }
+
+    [Fact]
+    public async Task StopAsyncWhenPreviousStopTimedOutThenWaitsForSynchronousJobToComplete()
+    {
+        // Arrange
+        using var cancellationTokenSource = CreateCancellationTokenSource();
+        var timeProvider = new ManualTimeProvider(new DateTimeOffset(2026, 4, 26, 10, 7, 5, TimeSpan.Zero));
+#pragma warning disable CA2007
+        await using var scheduler = new JobScheduler(timeProvider);
+#pragma warning restore CA2007
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var job = new CallbackJob(() =>
+        {
+            started.SetResult();
+            gate.Task.Wait(WaitTimeout);
+        });
+        var handle = scheduler.AddJob("*/10 * * * * *", job, "sample");
+        await scheduler.StartAsync();
+
+        handle.Trigger();
+        await started.Task.WaitAsync(cancellationTokenSource.Token);
+
+        using var stopCancellation = new CancellationTokenSource();
+        await stopCancellation.CancelAsync();
+        Assert.False(await scheduler.StopAsync(stopCancellation.Token));
+
+        // Act
+        var stopTask = scheduler.StopAsync(cancellationTokenSource.Token);
+
+        // Assert
+        await Task.Delay(200, cancellationTokenSource.Token);
+        Assert.False(stopTask.IsCompleted);
+
+        gate.SetResult();
+        Assert.True(await stopTask.ConfigureAwait(true));
+        Assert.True(job.HasExecuted);
+    }
+
+    [Fact]
+    public async Task StopAsyncWhenAlreadyStoppingThenWaitsForJobToComplete()
+    {
+        // Arrange
+        using var cancellationTokenSource = CreateCancellationTokenSource();
+        var timeProvider = new ManualTimeProvider(new DateTimeOffset(2026, 4, 26, 10, 7, 5, TimeSpan.Zero));
+#pragma warning disable CA2007
+        await using var scheduler = new JobScheduler(timeProvider);
+#pragma warning restore CA2007
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var job = new GateJob(_ => new ValueTask(gate.Task));
+        scheduler.AddJob("*/10 * * * * *", job, "sample");
+        await scheduler.StartAsync();
+
+        await timeProvider.AdvanceAsync(TimeSpan.FromSeconds(5), cancellationTokenSource.Token);
+        await job.Started.WaitAsync(cancellationTokenSource.Token);
+
+        // Act
+        var stopTask1 = scheduler.StopAsync(cancellationTokenSource.Token);
+        var stopTask2 = scheduler.StopAsync(cancellationTokenSource.Token);
+
+        // Assert
+        await Task.Delay(200, cancellationTokenSource.Token);
+        Assert.False(stopTask1.IsCompleted);
+        Assert.False(stopTask2.IsCompleted);
+
+        gate.SetResult();
+        Assert.True(await stopTask1.ConfigureAwait(true));
+        Assert.True(await stopTask2.ConfigureAwait(true));
+        Assert.True(job.Completed.IsCompleted);
+    }
+
+    [Fact]
+    public async Task StopAsyncWhenNotRunningThenReturnsTrue()
+    {
+        // Arrange
+#pragma warning disable CA2007
+        await using var scheduler = new JobScheduler();
+#pragma warning restore CA2007
+
+        // Act & Assert
+        Assert.True(await scheduler.StopAsync(TestContext.Current.CancellationToken));
+
+        await scheduler.StartAsync();
+        Assert.True(await scheduler.StopAsync(TestContext.Current.CancellationToken));
+        Assert.True(await scheduler.StopAsync(TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task DisposeAsyncWhenJobIsRunningThenWaitsForItToComplete()
+    {
+        // Arrange
+        using var cancellationTokenSource = CreateCancellationTokenSource();
+        var timeProvider = new ManualTimeProvider(new DateTimeOffset(2026, 4, 26, 10, 7, 5, TimeSpan.Zero));
+        var scheduler = new JobScheduler(timeProvider);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var job = new GateJob(_ => new ValueTask(gate.Task));
+        scheduler.AddJob("*/10 * * * * *", job, "sample");
+        await scheduler.StartAsync();
+
+        await timeProvider.AdvanceAsync(TimeSpan.FromSeconds(5), cancellationTokenSource.Token);
+        await job.Started.WaitAsync(cancellationTokenSource.Token);
+
+        // Act
+        var disposeTask = scheduler.DisposeAsync().AsTask();
+
+        // Assert
+        await Task.Delay(200, cancellationTokenSource.Token);
+        Assert.False(disposeTask.IsCompleted);
+
+        gate.SetResult();
+        await disposeTask.WaitAsync(cancellationTokenSource.Token);
+        Assert.True(job.Completed.IsCompleted);
+    }
+
+    [Fact]
+    public async Task DisposeAsyncWhenStopTimedOutThenDoesNotWaitForJob()
+    {
+        // Arrange
+        using var cancellationTokenSource = CreateCancellationTokenSource();
+        var timeProvider = new ManualTimeProvider(new DateTimeOffset(2026, 4, 26, 10, 7, 5, TimeSpan.Zero));
+        var scheduler = new JobScheduler(timeProvider);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var job = new GateJob(_ => new ValueTask(gate.Task));
+        scheduler.AddJob("*/10 * * * * *", job, "sample");
+        await scheduler.StartAsync();
+
+        await timeProvider.AdvanceAsync(TimeSpan.FromSeconds(5), cancellationTokenSource.Token);
+        await job.Started.WaitAsync(cancellationTokenSource.Token);
+
+        using var stopCancellation = new CancellationTokenSource();
+        await stopCancellation.CancelAsync();
+        Assert.False(await scheduler.StopAsync(stopCancellation.Token));
+
+        // Act
+        await scheduler.DisposeAsync().AsTask().WaitAsync(cancellationTokenSource.Token);
+
+        // Assert
+        Assert.False(job.Completed.IsCompleted);
+
+        gate.SetResult();
+        await job.Completed.WaitAsync(cancellationTokenSource.Token);
+    }
+
+    [Fact]
     public async Task MisfirePolicyCatchUpWhenMaxCatchUpIsSetThenLimitsExecutionsAndResumesFromNow()
     {
         // Arrange

@@ -95,7 +95,11 @@ public sealed class JobScheduler : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         // Dispose asynchronously after the execution loop has been stopped, without a deadline.
-        _ = await StopAsync(CancellationToken.None).ConfigureAwait(false);
+        if (IsRunning)
+        {
+            _ = await StopAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+
         lock (sync)
         {
             disposed = true;
@@ -148,24 +152,23 @@ public sealed class JobScheduler : IAsyncDisposable
     // returned the scheduler is marked stopped and its jobs have been signaled to cancel.
     public async Task<bool> StopAsync(CancellationToken cancellationToken = default)
     {
-        CancellationTokenSource? currentCancellationTokenSource;
+        CancellationTokenSource? currentCancellationTokenSource = null;
         Task? currentLoopTask;
 
         lock (sync)
         {
-            if (!isRunning)
+            if (isRunning)
             {
-                return true;
+                isRunning = false;
+                currentCancellationTokenSource = cancellationTokenSource;
+                cancellationTokenSource = null;
+                stoppingLoopTask = loopTask;
+                loopTask = null;
+
+                SignalWakeupUnsafe();
             }
 
-            isRunning = false;
-            currentCancellationTokenSource = cancellationTokenSource;
-            currentLoopTask = loopTask;
-            cancellationTokenSource = null;
-            loopTask = null;
-            stoppingLoopTask = currentLoopTask;
-
-            SignalWakeupUnsafe();
+            currentLoopTask = stoppingLoopTask;
         }
 
         if (currentCancellationTokenSource is not null)

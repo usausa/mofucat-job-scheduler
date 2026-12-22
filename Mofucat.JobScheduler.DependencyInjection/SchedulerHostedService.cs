@@ -52,14 +52,14 @@ public sealed class SchedulerHostedService : IHostedService
     {
         var stopped = await scheduler.StopAsync(cancellationToken).ConfigureAwait(false);
 
-        if (errorHandler is not null)
-        {
-            scheduler.JobError -= errorHandler;
-            errorHandler = null;
-        }
-
         if (stopped)
         {
+            if (errorHandler is not null)
+            {
+                scheduler.JobError -= errorHandler;
+                errorHandler = null;
+            }
+
             log.InfoSchedulerStopped();
         }
         else
