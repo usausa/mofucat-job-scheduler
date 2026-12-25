@@ -4,13 +4,15 @@ internal sealed class ScheduledJob
 {
     private readonly Lock sync = new();
 
+    private readonly bool named;
+
     private int runningCount;
 
     private volatile JobState state;
 
     public string Name { get; }
 
-    public string? DiagnosticName { get; }
+    public string? DiagnosticName => named ? Name : null;
 
     public CronExpression Cron { get; }
 
@@ -57,7 +59,7 @@ internal sealed class ScheduledJob
     public ScheduledJob(JobScheduler scheduler, string name, bool named, string cronExpression, CronExpression cron, ISchedulerJob job, MisfirePolicy misfirePolicy, int maxCatchUp, TimeZoneInfo? timeZone, ConcurrencyPolicy concurrencyPolicy, TimeSpan? timeout)
     {
         Name = name;
-        DiagnosticName = named ? name : null;
+        this.named = named;
         Cron = cron;
         Job = job;
         MisfirePolicy = misfirePolicy;
@@ -79,11 +81,11 @@ internal sealed class ScheduledJob
         return true;
     }
 
-    public void CompleteExecution(DateTimeOffset time, TimeSpan duration, Exception? exception)
+    public void CompleteExecution(DateTimeOffset time, TimeSpan duration, Exception? exception, bool canceled)
     {
         lock (sync)
         {
-            LastExecution = new JobExecutionResult(time, duration, exception);
+            LastExecution = new JobExecutionResult(time, duration, exception, canceled);
         }
     }
 

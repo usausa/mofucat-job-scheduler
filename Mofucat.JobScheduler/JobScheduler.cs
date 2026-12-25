@@ -323,7 +323,7 @@ public sealed class JobScheduler : IAsyncDisposable
     {
         lock (sync)
         {
-            return job.State == JobState.Removed ? null : job.Next;
+            return !isRunning || (job.State == JobState.Removed) ? null : job.Next;
         }
     }
 
@@ -618,7 +618,8 @@ public sealed class JobScheduler : IAsyncDisposable
     {
         var activity = SchedulerDiagnostics.StartExecution(job.DiagnosticName);
         var timestamp = timeProvider.GetTimestamp();
-        Exception? exception = null;
+        Exception? exception;
+        bool canceled;
 #pragma warning disable CA1031
         try
         {
@@ -630,20 +631,25 @@ public sealed class JobScheduler : IAsyncDisposable
             {
                 await job.Job.ExecuteAsync(fireTime, cancellationToken).ConfigureAwait(false);
             }
+
+            exception = null;
+            canceled = false;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            // Ignore
+            exception = null;
+            canceled = true;
         }
         catch (Exception ex)
         {
             exception = ex;
+            canceled = false;
         }
 #pragma warning restore CA1031
 
         var duration = timeProvider.GetElapsedTime(timestamp);
-        job.CompleteExecution(fireTime, duration, exception);
-        SchedulerDiagnostics.RecordExecution(activity, job.DiagnosticName, duration, exception);
+        job.CompleteExecution(fireTime, duration, exception, canceled);
+        SchedulerDiagnostics.RecordExecution(activity, job.DiagnosticName, duration, exception, canceled);
 
         if ((exception is not null) && (JobError is { } errorHandler))
         {
@@ -652,7 +658,7 @@ public sealed class JobScheduler : IAsyncDisposable
 
         if (JobCompleted is { } completedHandler)
         {
-            InvokeHandler(completedHandler, new JobCompletedEventArgs(job.Name, fireTime, duration, exception));
+            InvokeHandler(completedHandler, new JobCompletedEventArgs(job.Name, fireTime, duration, exception, canceled));
         }
 
         SchedulerDiagnostics.StopExecution(activity);

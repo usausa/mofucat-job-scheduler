@@ -137,6 +137,28 @@ public sealed class JobHandleTests
     }
 
     [Fact]
+    public async Task TriggerWhenJobHasNoNextExecutionThenExecutesJob()
+    {
+        using var cancellationTokenSource = CreateCancellationTokenSource();
+        var timeProvider = new ManualTimeProvider(new DateTimeOffset(2026, 4, 26, 10, 7, 5, TimeSpan.Zero));
+#pragma warning disable CA2007
+        await using var scheduler = new JobScheduler(timeProvider);
+#pragma warning restore CA2007
+        var job = new RecordingJob();
+        var handle = scheduler.AddJob("0 0 31 2 *", job, "sample");
+        await scheduler.StartAsync();
+
+        var triggered = handle.Trigger();
+        await job.WaitForExecutionAsync(cancellationTokenSource.Token);
+
+        Assert.True(triggered);
+        Assert.Equal(JobState.Scheduled, handle.State);
+        Assert.Null(handle.NextExecutionTime);
+
+        await scheduler.StopAsync(TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
     public async Task TriggerWhenSchedulerIsNotRunningOrJobIsRemovedThenReturnsFalse()
     {
         var timeProvider = new ManualTimeProvider(new DateTimeOffset(2026, 4, 26, 10, 7, 5, TimeSpan.Zero));
@@ -183,6 +205,7 @@ public sealed class JobHandleTests
         Assert.Equal(new DateTimeOffset(2026, 4, 26, 10, 7, 5, TimeSpan.Zero), last.Time);
         Assert.Equal(TimeSpan.FromSeconds(3), last.Duration);
         Assert.Null(last.Exception);
+        Assert.False(last.Canceled);
 
         await scheduler.StopAsync(TestContext.Current.CancellationToken);
     }

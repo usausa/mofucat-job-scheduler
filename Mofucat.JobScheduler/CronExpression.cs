@@ -12,6 +12,32 @@ public sealed class CronExpression
     // day-of-week is restricted by a non-wildcard value
     private const byte DayOfWeekRestricted = 0x2;
     private const byte TimeWildcard = 0x4;
+    private const byte DayWildcard = 0x8;
+
+    private const int EndYear = 10000;
+
+    private const long MinTransitionInterval = 6 * TimeSpan.TicksPerDay;
+    private const long MinReturnInterval = 31 * TimeSpan.TicksPerDay;
+
+    private const ulong Days1To29 = (1UL << 30) - 1;
+    private const ulong MonthsWithDay30 = 0b1_1111_1111_1010;
+    private const ulong MonthsWithDay31 = 0b1_0101_1010_1010;
+    private const ulong WeeklyRepeat = 0x8_1020_4081;
+
+    private const uint AllHours = 0xFF_FFFF;
+    private const uint AllDaysOfMonth = 0xFFFF_FFFE;
+    private const ushort AllMonths = 0x1FFE;
+    private const byte AllDaysOfWeek = 0x7F;
+
+    private const ulong OutOfRange = 1UL << 63;
+
+    private static CronExpression? yearly;
+    private static CronExpression? annually;
+    private static CronExpression? monthly;
+    private static CronExpression? weekly;
+    private static CronExpression? daily;
+    private static CronExpression? midnight;
+    private static CronExpression? hourly;
 
     // Days per month table
     private static ReadOnlySpan<byte> DaysInMonthTable => [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
@@ -64,54 +90,72 @@ public sealed class CronExpression
     // Parse
     //--------------------------------------------------------------------------------
 
-    public static CronExpression Parse(string expression)
-    {
-        var failure = default(ParseFailure);
-        return ParseCore(expression, ref failure) ?? throw CreateFormatException(expression, failure);
-    }
+    public static CronExpression Parse(string expression) =>
+        ParseCore(expression, out var failure) ?? throw CreateFormatException(expression, failure);
 
     public static bool TryParse([NotNullWhen(true)] string? expression, [NotNullWhen(true)] out CronExpression? result)
     {
-        var failure = default(ParseFailure);
-        result = expression is null ? null : ParseCore(expression, ref failure);
+        result = expression is null ? null : ParseCore(expression, out _);
         return result is not null;
     }
 
-    private static CronExpression? ParseCore(string expression, ref ParseFailure failure)
+    private static CronExpression? ParseCore(string expression, out ParseFailure failure)
     {
+        failure = default;
         var span = expression.AsSpan();
-        var index = 0;
-        while ((index < span.Length) && IsSeparator(span[index]))
+        ref var head = ref MemoryMarshal.GetReference(span);
+        var end = span.Length;
+        while ((end > 0) && IsSeparator(Unsafe.Add(ref head, end - 1)))
         {
-            index++;
+            end--;
         }
 
-        if ((index < span.Length) && (span[index] == '@'))
+        if (end == 0)
         {
-            return ParseMacro(expression, index, ref failure);
-        }
-
-        var fieldCount = CountFields(span);
-        if ((fieldCount != 5) && (fieldCount != 6))
-        {
-            failure = new ParseFailure(ParseError.FieldCount, 0, String.Empty, 0, 0);
             return null;
         }
 
-        var includesSeconds = fieldCount == 6;
+        while (IsSeparator(head))
+        {
+            head = ref Unsafe.Add(ref head, 1);
+            end--;
+        }
+
+        if (head == '@')
+        {
+            return ParseMacro(expression, ref head, end, out failure);
+        }
+
+        if (!SplitLastField(ref head, ref end, out var dayOfWeek) ||
+            !SplitLastField(ref head, ref end, out var month) ||
+            !SplitLastField(ref head, ref end, out var dayOfMonth) ||
+            !SplitLastField(ref head, ref end, out var hour))
+        {
+            return null;
+        }
+
+        var second = default((int Start, int Length));
+        var includesSeconds = SplitLastField(ref head, ref end, out var minute);
+        if (includesSeconds && SplitLastField(ref head, ref end, out second))
+        {
+            return null;
+        }
+
+        var flags = 0;
         var seconds = 1UL;
-        if (includesSeconds && !ParseField(span, ref index, 0, 59, "second", FieldNames.None, out seconds, out _, ref failure))
+        if ((includesSeconds && !ParseField(ref head, second, 0, 59, FieldKind.Second, 0, 0, out seconds, ref flags, ref failure)) ||
+            !ParseField(ref head, minute, 0, 59, FieldKind.Minute, TimeWildcard, 0, out var minutes, ref flags, ref failure) ||
+            !ParseField(ref head, hour, 0, 23, FieldKind.Hour, TimeWildcard, 0, out var hours, ref flags, ref failure) ||
+            !ParseField(ref head, dayOfMonth, 1, 31, FieldKind.DayOfMonth, DayWildcard, DayOfMonthRestricted, out var daysOfMonth, ref flags, ref failure) ||
+            !ParseField(ref head, month, 1, 12, FieldKind.Month, 0, 0, out var months, ref flags, ref failure) ||
+            !ParseField(ref head, dayOfWeek, 0, 7, FieldKind.DayOfWeek, DayWildcard, DayOfWeekRestricted, out var daysOfWeek, ref flags, ref failure))
         {
             return null;
         }
 
-        if (!ParseField(span, ref index, 0, 59, "minute", FieldNames.None, out var minutes, out var minuteShape, ref failure) ||
-            !ParseField(span, ref index, 0, 23, "hour", FieldNames.None, out var hours, out var hourShape, ref failure) ||
-            !ParseField(span, ref index, 1, 31, "day-of-month", FieldNames.None, out var daysOfMonth, out var dayOfMonthShape, ref failure) ||
-            !ParseField(span, ref index, 1, 12, "month", FieldNames.Month, out var months, out _, ref failure) ||
-            !ParseField(span, ref index, 0, 7, "day-of-week", FieldNames.DayOfWeek, out var daysOfWeek, out var dayOfWeekShape, ref failure))
+        if (((daysOfMonth & Days1To29) == 0) && ((flags & (DayWildcard | DayOfWeekRestricted)) != DayOfWeekRestricted))
         {
-            return null;
+            months &= (daysOfMonth & (1UL << 30)) != 0 ? MonthsWithDay30 : MonthsWithDay31;
         }
 
         return new CronExpression(
@@ -122,58 +166,56 @@ public sealed class CronExpression
             (uint)hours,
             (uint)daysOfMonth,
             (ushort)months,
-            (byte)NormalizeDayOfWeek(daysOfWeek),
-            GetFlags(minuteShape, hourShape, dayOfMonthShape, dayOfWeekShape));
+            (byte)((daysOfWeek | (daysOfWeek >> 7)) & AllDaysOfWeek),
+            (byte)flags);
     }
 
-    private static CronExpression? ParseMacro(string expression, int start, ref ParseFailure failure)
+    private static CronExpression? ParseMacro(string expression, ref char head, int length, out ParseFailure failure)
     {
-        var span = expression.AsSpan();
-        var end = start + 1;
-        while ((end < span.Length) && !IsSeparator(span[end]))
+        failure = new ParseFailure(FieldKind.Macro, default, false, 0, 0);
+        return MemoryMarshal.CreateReadOnlySpan(ref head, length) switch
         {
-            end++;
-        }
-
-        for (var i = end; i < span.Length; i++)
-        {
-            if (!IsSeparator(span[i]))
-            {
-                failure = new ParseFailure(ParseError.Macro, start, String.Empty, 0, 0);
-                return null;
-            }
-        }
-
-        var allHours = (uint)BuildMask(0, 23, 1);
-        var allDaysOfMonth = (uint)BuildMask(1, 31, 1);
-        var allMonths = (ushort)BuildMask(1, 12, 1);
-        var allDaysOfWeek = (byte)BuildMask(0, 6, 1);
-        var result = span[(start + 1)..end] switch
-        {
-            "yearly" or "annually" => new CronExpression(expression, false, 1UL, 1UL, 1U, 1U << 1, 1 << 1, allDaysOfWeek, DayOfMonthRestricted),
-            "monthly" => new CronExpression(expression, false, 1UL, 1UL, 1U, 1U << 1, allMonths, allDaysOfWeek, DayOfMonthRestricted),
-            "weekly" => new CronExpression(expression, false, 1UL, 1UL, 1U, allDaysOfMonth, allMonths, 1, DayOfWeekRestricted),
-            "daily" or "midnight" => new CronExpression(expression, false, 1UL, 1UL, 1U, allDaysOfMonth, allMonths, allDaysOfWeek, 0),
-            "hourly" => new CronExpression(expression, false, 1UL, 1UL, allHours, allDaysOfMonth, allMonths, allDaysOfWeek, TimeWildcard),
+            "@yearly" => GetMacro(ref yearly, expression, length, 1U, 1U << 1, 1 << 1, AllDaysOfWeek, DayWildcard | DayOfMonthRestricted),
+            "@annually" => GetMacro(ref annually, expression, length, 1U, 1U << 1, 1 << 1, AllDaysOfWeek, DayWildcard | DayOfMonthRestricted),
+            "@monthly" => GetMacro(ref monthly, expression, length, 1U, 1U << 1, AllMonths, AllDaysOfWeek, DayWildcard | DayOfMonthRestricted),
+            "@weekly" => GetMacro(ref weekly, expression, length, 1U, AllDaysOfMonth, AllMonths, 1, DayWildcard | DayOfWeekRestricted),
+            "@daily" => GetMacro(ref daily, expression, length, 1U, AllDaysOfMonth, AllMonths, AllDaysOfWeek, DayWildcard),
+            "@midnight" => GetMacro(ref midnight, expression, length, 1U, AllDaysOfMonth, AllMonths, AllDaysOfWeek, DayWildcard),
+            "@hourly" => GetMacro(ref hourly, expression, length, AllHours, AllDaysOfMonth, AllMonths, AllDaysOfWeek, DayWildcard | TimeWildcard),
             _ => null
         };
+    }
 
-        if (result is null)
+    private static CronExpression GetMacro(ref CronExpression? macro, string expression, int length, uint hoursMask, uint daysOfMonthMask, ushort monthsMask, byte daysOfWeekMask, byte flags)
+    {
+        if (length != expression.Length)
         {
-            failure = new ParseFailure(ParseError.Macro, start, String.Empty, 0, 0);
+            return new CronExpression(expression, false, 1UL, 1UL, hoursMask, daysOfMonthMask, monthsMask, daysOfWeekMask, flags);
         }
 
-        return result;
+        return macro ??= new CronExpression(expression, false, 1UL, 1UL, hoursMask, daysOfMonthMask, monthsMask, daysOfWeekMask, flags);
     }
 
     private static FormatException CreateFormatException(string expression, ParseFailure failure) =>
-        failure.Error switch
+        failure.Kind switch
         {
-            ParseError.FieldCount => new FormatException($"Cron expression must have 5 or 6 fields. expression=[{expression}]"),
-            ParseError.Macro => new FormatException($"Unsupported macro. expression=[{expression}]"),
-            ParseError.ValueOutOfRange => new FormatException($"Value out of range in field. min=[{failure.Min}], max=[{failure.Max}], name=[{failure.Name}], field=[{GetField(expression, failure.FieldStart)}]"),
-            _ => new FormatException($"Invalid field. name=[{failure.Name}], field=[{GetField(expression, failure.FieldStart)}]")
+            FieldKind.None => new FormatException($"Cron expression must have 5 or 6 fields. expression=[{expression}]"),
+            FieldKind.Macro => new FormatException($"Unsupported macro. expression=[{expression}]"),
+            FieldKind.Second => CreateFieldFormatException(expression, failure, "second"),
+            FieldKind.Minute => CreateFieldFormatException(expression, failure, "minute"),
+            FieldKind.Hour => CreateFieldFormatException(expression, failure, "hour"),
+            FieldKind.DayOfMonth => CreateFieldFormatException(expression, failure, "day-of-month"),
+            FieldKind.Month => CreateFieldFormatException(expression, failure, "month"),
+            _ => CreateFieldFormatException(expression, failure, "day-of-week")
         };
+
+    private static FormatException CreateFieldFormatException(string expression, ParseFailure failure, string name)
+    {
+        var field = expression.AsSpan().TrimStart().Slice(failure.Field.Start, failure.Field.Length);
+        return new FormatException(failure.IsOutOfRange
+            ? $"Value out of range in field. min=[{failure.Min}], max=[{failure.Max}], name=[{name}], field=[{field}]"
+            : $"Invalid field. name=[{name}], field=[{field}]");
+    }
 
     //--------------------------------------------------------------------------------
     // Next
@@ -192,23 +234,28 @@ public sealed class CronExpression
         }
 
         var local = TimeZoneInfo.ConvertTime(from, timeZone);
-        var next = FindNextLocal(local.DateTime, false);
-        if (next is null)
+        if (GetNextOccurrence(local) is not { } candidate)
         {
             return null;
         }
 
-        var value = next.Value;
-        if (!timeZone.IsAmbiguousTime(value))
+        if (timeZone.GetUtcOffset(candidate) == local.Offset)
         {
-            var candidate = TimeZoneInfo.ConvertTime(new DateTimeOffset(value, local.Offset), timeZone);
-            if (candidate.Offset == local.Offset)
+            var wildcard = (flags & TimeWildcard) != 0;
+            var interval = candidate.UtcTicks - local.UtcTicks;
+            if ((interval <= MinTransitionInterval) && (wildcard || (interval >= TimeSpan.TicksPerDay)))
+            {
+                return candidate;
+            }
+
+            if (!timeZone.IsAmbiguousTime(candidate.DateTime) &&
+                (!wildcard || (interval <= MinReturnInterval) || (timeZone.GetUtcOffset(MoveUtc(local, TimeSpan.TicksPerDay)) == local.Offset)))
             {
                 return candidate;
             }
         }
 
-        return GetNextOccurrenceAroundTransition(local, value, timeZone);
+        return GetNextOccurrenceAroundTransition(local, candidate, timeZone);
     }
 
     public IEnumerable<DateTimeOffset> GetOccurrences(DateTimeOffset from, DateTimeOffset to)
@@ -241,79 +288,67 @@ public sealed class CronExpression
     private static DateTimeOffset MoveBack(DateTimeOffset from) => from == DateTimeOffset.MinValue ? from : from.AddTicks(-1);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private DateTimeOffset? GetNextOccurrenceAroundTransition(DateTimeOffset local, DateTime value, TimeZoneInfo timeZone)
+    private DateTimeOffset? GetNextOccurrenceAroundTransition(DateTimeOffset from, DateTimeOffset candidate, TimeZoneInfo timeZone)
     {
-        var time = local.DateTime;
-        if (timeZone.IsAmbiguousTime(time))
+        var wildcard = (flags & TimeWildcard) != 0;
+        if (wildcard)
         {
-            var (earlyOffset, lateOffset) = GetAmbiguousOffsets(timeZone, time);
-            var end = GetTransitionEnd(timeZone, time, true);
-            var wildcard = (flags & TimeWildcard) != 0;
-            if (local.Offset == earlyOffset)
+            var delta = from.Offset - timeZone.GetUtcOffset(MoveUtc(from, TimeSpan.TicksPerDay));
+            if ((delta > TimeSpan.Zero) && (timeZone.GetUtcOffset(from + delta) != from.Offset))
             {
-                if (value < end)
-                {
-                    return new DateTimeOffset(value, earlyOffset);
-                }
-
-                if (wildcard)
-                {
-                    var late = FindNextLocal(end - (earlyOffset - lateOffset), true);
-                    if (late < end)
-                    {
-                        return new DateTimeOffset(late.Value, lateOffset);
-                    }
-                }
-            }
-            else if (value < end)
-            {
-                if (wildcard)
-                {
-                    return new DateTimeOffset(value, lateOffset);
-                }
-
-                var next = FindNextLocal(end, true);
-                if (next is null)
+                if (GetNextOccurrence(FindTransition(from, from + delta, timeZone).AddTicks(-1)) is not { } repeated)
                 {
                     return null;
                 }
 
-                value = next.Value;
+                candidate = repeated;
             }
         }
 
-        return ResolveLocal(value, timeZone);
-    }
-
-    private DateTimeOffset? ResolveLocal(DateTime value, TimeZoneInfo timeZone)
-    {
-        while (timeZone.IsInvalidTime(value))
+        while (true)
         {
-            var end = GetTransitionEnd(timeZone, value, false);
-            if ((flags & TimeWildcard) == 0)
+            var before = timeZone.GetUtcOffset(MoveUtc(candidate, -TimeSpan.TicksPerDay));
+            var first = new DateTimeOffset(candidate.DateTime, before);
+            var after = timeZone.GetUtcOffset(first);
+            DateTimeOffset start;
+            if (after == before)
             {
-                return new DateTimeOffset(end, timeZone.GetUtcOffset(end));
+                if (first > from)
+                {
+                    return first;
+                }
+
+                if (wildcard)
+                {
+                    return candidate;
+                }
+
+                var transition = FindTransition(first, candidate, timeZone);
+                start = transition + (before - transition.Offset);
+            }
+            else
+            {
+                var second = new DateTimeOffset(candidate.DateTime, after);
+                if ((after < before) || (timeZone.GetUtcOffset(second) == after))
+                {
+                    return second;
+                }
+
+                start = FindTransition(second, first, timeZone);
+                if (!wildcard)
+                {
+                    return start;
+                }
             }
 
-            var next = FindNextLocal(end, true);
-            if (next is null)
+            if (GetNextOccurrence(start.AddTicks(-1)) is not { } next)
             {
                 return null;
             }
 
-            value = next.Value;
+            candidate = next;
         }
-
-        if (timeZone.IsAmbiguousTime(value))
-        {
-            return new DateTimeOffset(value, GetAmbiguousOffsets(timeZone, value).Early);
-        }
-
-        return new DateTimeOffset(value, timeZone.GetUtcOffset(value));
     }
-
-    private DateTime? FindNextLocal(DateTime time, bool inclusive) =>
-        GetNextOccurrence(new DateTimeOffset(inclusive ? time.AddTicks(-1) : time, TimeSpan.Zero))?.DateTime;
 
     private DateTimeOffset? GetNextOccurrenceWithoutSeconds(DateTimeOffset from)
     {
@@ -337,13 +372,12 @@ public sealed class CronExpression
             AdjustDay(ref year, ref month, ref day);
         }
 
-        var maxYear = year + 5;
-        while (year < maxYear)
+        while (year < EndYear)
         {
             // Reset the lower components and advance to the next matching month
             if ((monthsMask & (1 << month)) == 0)
             {
-                if (!AdvanceToNextMonth(ref year, ref month, maxYear))
+                if (!AdvanceToNextMonth(ref year, ref month))
                 {
                     break;
                 }
@@ -354,42 +388,15 @@ public sealed class CronExpression
                 continue;
             }
 
-            var maxDay = DaysInMonth(year, month);
-            if (day > maxDay)
-            {
-                // If the current day exceeds the end of the month, move to the first day of the next month
-                month++;
-                if (month > 12)
-                {
-                    month = 1;
-                    year++;
-                }
-
-                day = 1;
-                hour = 0;
-                minute = 0;
-                continue;
-            }
-
             if (!IsDayMatch(year, month, day))
             {
-                // If the day does not match, try the next day
-                day++;
+                // If the day does not match, move to the next matching day or to the first day of the next month
                 hour = 0;
                 minute = 0;
-                if (day > maxDay)
+                if (!AdvanceToNextDay(ref year, ref month, ref day))
                 {
-                    month++;
-                    if (month > 12)
-                    {
-                        month = 1;
-                        year++;
-                    }
-
-                    day = 1;
+                    continue;
                 }
-
-                continue;
             }
 
             var nextHour = FindNextBit(hoursMask, hour, 23);
@@ -399,18 +406,7 @@ public sealed class CronExpression
                 day++;
                 hour = 0;
                 minute = 0;
-                if (day > maxDay)
-                {
-                    month++;
-                    if (month > 12)
-                    {
-                        month = 1;
-                        year++;
-                    }
-
-                    day = 1;
-                }
-
+                AdjustDay(ref year, ref month, ref day);
                 continue;
             }
 
@@ -431,17 +427,7 @@ public sealed class CronExpression
                 {
                     day++;
                     hour = 0;
-                    if (day > maxDay)
-                    {
-                        month++;
-                        if (month > 12)
-                        {
-                            month = 1;
-                            year++;
-                        }
-
-                        day = 1;
-                    }
+                    AdjustDay(ref year, ref month, ref day);
                 }
 
                 continue;
@@ -484,12 +470,11 @@ public sealed class CronExpression
         }
 
         var offset = from.Offset;
-        var maxYear = year + 5;
-        while (year < maxYear)
+        while (year < EndYear)
         {
             if ((monthsMask & (1 << month)) == 0)
             {
-                if (!AdvanceToNextMonth(ref year, ref month, maxYear))
+                if (!AdvanceToNextMonth(ref year, ref month))
                 {
                     break;
                 }
@@ -501,42 +486,15 @@ public sealed class CronExpression
                 continue;
             }
 
-            var maxDay = DaysInMonth(year, month);
-            if (day > maxDay)
-            {
-                month++;
-                if (month > 12)
-                {
-                    month = 1;
-                    year++;
-                }
-
-                day = 1;
-                hour = 0;
-                minute = 0;
-                second = 0;
-                continue;
-            }
-
             if (!IsDayMatch(year, month, day))
             {
-                day++;
                 hour = 0;
                 minute = 0;
                 second = 0;
-                if (day > maxDay)
+                if (!AdvanceToNextDay(ref year, ref month, ref day))
                 {
-                    month++;
-                    if (month > 12)
-                    {
-                        month = 1;
-                        year++;
-                    }
-
-                    day = 1;
+                    continue;
                 }
-
-                continue;
             }
 
             var nextHour = FindNextBit(hoursMask, hour, 23);
@@ -546,18 +504,7 @@ public sealed class CronExpression
                 hour = 0;
                 minute = 0;
                 second = 0;
-                if (day > maxDay)
-                {
-                    month++;
-                    if (month > 12)
-                    {
-                        month = 1;
-                        year++;
-                    }
-
-                    day = 1;
-                }
-
+                AdjustDay(ref year, ref month, ref day);
                 continue;
             }
 
@@ -578,17 +525,7 @@ public sealed class CronExpression
                 {
                     day++;
                     hour = 0;
-                    if (day > maxDay)
-                    {
-                        month++;
-                        if (month > 12)
-                        {
-                            month = 1;
-                            year++;
-                        }
-
-                        day = 1;
-                    }
+                    AdjustDay(ref year, ref month, ref day);
                 }
 
                 continue;
@@ -613,17 +550,7 @@ public sealed class CronExpression
                     {
                         hour = 0;
                         day++;
-                        if (day > maxDay)
-                        {
-                            month++;
-                            if (month > 12)
-                            {
-                                month = 1;
-                                year++;
-                            }
-
-                            day = 1;
-                        }
+                        AdjustDay(ref year, ref month, ref day);
                     }
                 }
 
@@ -642,165 +569,218 @@ public sealed class CronExpression
     // Parse helper
     //--------------------------------------------------------------------------------
 
-    private static int CountFields(ReadOnlySpan<char> expression)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsSeparator(char c) =>
+        c <= ' ' ? (c == ' ') || ((uint)(c - '\t') <= ('\r' - '\t')) : (c > '\u007F') && IsUnicodeSeparator(c);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsUnicodeSeparator(char c) =>
+        c is '\u0085' or '\u00A0' or '\u1680' or (>= '\u2000' and <= '\u200A') or '\u2028' or '\u2029' or '\u202F' or '\u205F' or '\u3000';
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool SplitLastField(ref char head, ref int end, out (int Start, int Length) field)
     {
-        var count = 0;
-        var separated = true;
-        foreach (var c in expression)
+        var start = end - 1;
+        while ((start > 0) && !IsSeparator(Unsafe.Add(ref head, start - 1)))
         {
-            if (IsSeparator(c))
-            {
-                separated = true;
-            }
-            else if (separated)
-            {
-                separated = false;
-                count++;
-            }
+            start--;
         }
 
-        return count;
+        field = (start, end - start);
+        if (start == 0)
+        {
+            return false;
+        }
+
+        do
+        {
+            start--;
+        }
+        while (IsSeparator(Unsafe.Add(ref head, start - 1)));
+
+        end = start;
+        return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsSeparator(char c) =>
-        (c == ' ') || ((c >= '\t') && (c <= '\r')) || ((c > '\u007F') && Char.IsWhiteSpace(c));
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool ParseField(ReadOnlySpan<char> expression, ref int index, int min, int max, string name, FieldNames names, out ulong mask, out FieldShape shape, ref ParseFailure failure)
+    private static bool ParseField(ref char head, (int Start, int Length) field, int min, int max, FieldKind kind, int wildcardFlag, int restrictedFlag, out ulong mask, ref int flags, ref ParseFailure failure)
     {
-        while (IsSeparator(expression[index]))
+        ref var first = ref Unsafe.Add(ref head, field.Start);
+        if (first == '*')
         {
-            index++;
-        }
-
-        var start = index;
-        if (expression[index] == '*')
-        {
-            if (((index + 1) == expression.Length) || IsSeparator(expression[index + 1]))
+            flags |= wildcardFlag;
+            if (field.Length == 1)
             {
-                index++;
-                shape = FieldShape.Wildcard;
                 mask = BuildMask(min, max, 1);
                 return true;
             }
 
-            shape = FieldShape.StartsWithWildcard;
+            flags |= restrictedFlag;
+            if ((field.Length is 3 or 4) && (Unsafe.Add(ref first, 1) == '/'))
+            {
+                var step = ParseShortNumber(ref Unsafe.Add(ref first, 2), field.Length - 2);
+                if (step > 0)
+                {
+                    mask = BuildMask(min, max, step);
+                    return true;
+                }
+            }
         }
         else
         {
-            shape = FieldShape.Other;
+            flags |= restrictedFlag;
+            if (field.Length <= 2)
+            {
+                var value = ParseShortNumber(ref first, field.Length);
+                if ((value >= min) && (value <= max))
+                {
+                    mask = 1UL << value;
+                    return true;
+                }
+            }
         }
 
-        mask = 0UL;
-        while (true)
+        mask = ParseItems(ref first, field.Length, min, max, kind);
+        if (mask is > 0 and < OutOfRange)
         {
-            int first;
-            int last;
-            if (expression[index] == '*')
-            {
-                index++;
-                first = min;
-                last = max;
-            }
-            else
-            {
-                var error = ParseValue(expression, ref index, min, max, names, out first);
-                if (error != ParseError.None)
-                {
-                    return Fail(out failure, error, start, name, min, max);
-                }
-
-                last = first;
-                if (index < expression.Length)
-                {
-                    if (expression[index] == '-')
-                    {
-                        index++;
-                        error = ParseValue(expression, ref index, min, max, names, out last);
-                        if (error != ParseError.None)
-                        {
-                            return Fail(out failure, error, start, name, min, max);
-                        }
-
-                        if (last < first)
-                        {
-                            return Fail(out failure, ParseError.ValueOutOfRange, start, name, min, max);
-                        }
-                    }
-                    else if (expression[index] == '/')
-                    {
-                        last = max;
-                    }
-                }
-            }
-
-            var step = 1;
-            if ((index < expression.Length) && (expression[index] == '/'))
-            {
-                index++;
-                if (!ParseStep(expression, ref index, out step))
-                {
-                    return Fail(out failure, ParseError.InvalidField, start, name, min, max);
-                }
-            }
-
-            mask |= BuildMask(first, last, step);
-
-            if ((index == expression.Length) || IsSeparator(expression[index]))
-            {
-                return true;
-            }
-
-            if (expression[index] != ',')
-            {
-                return Fail(out failure, ParseError.InvalidField, start, name, min, max);
-            }
-
-            index++;
-            if ((index == expression.Length) || IsSeparator(expression[index]))
-            {
-                return Fail(out failure, ParseError.InvalidField, start, name, min, max);
-            }
+            return true;
         }
+
+        failure = new ParseFailure(kind, field, mask != 0, min, max);
+        return false;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static ParseError ParseValue(ReadOnlySpan<char> expression, ref int index, int min, int max, FieldNames names, out int value)
+    private static int ParseShortNumber(ref char field, int length)
     {
-        var number = (index < expression.Length) && ((uint)(expression[index] - '0') <= 9) ? ParseNumber(expression, ref index) : ParseName(expression, ref index, names);
-        value = (int)number;
-        if ((number >= min) && (number <= max))
-        {
-            return ParseError.None;
-        }
-
-        return number < 0 ? ParseError.InvalidField : ParseError.ValueOutOfRange;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool ParseStep(ReadOnlySpan<char> expression, ref int index, out int step)
-    {
-        var value = ParseNumber(expression, ref index);
-        step = (int)value;
-        return (value > 0) && (value <= Int32.MaxValue);
-    }
-
-    private static long ParseName(ReadOnlySpan<char> expression, ref int index, FieldNames names)
-    {
-        var start = index;
-        while ((index < expression.Length) && Char.IsAsciiLetter(expression[index]))
-        {
-            index++;
-        }
-
-        if ((names == FieldNames.None) || ((index - start) != 3))
+        var value = field - '0';
+        if ((uint)value > 9)
         {
             return -1;
         }
 
-        var key = ((expression[start] | 0x20) << 16) | ((expression[start + 1] | 0x20) << 8) | (expression[start + 2] | 0x20);
-        return names == FieldNames.Month ? GetMonth(key) : GetDayOfWeek(key);
+        if (length == 1)
+        {
+            return value;
+        }
+
+        var ones = Unsafe.Add(ref field, 1) - '0';
+        return (uint)ones > 9 ? -1 : (value * 10) + ones;
+    }
+
+    private static ulong ParseItems(ref char field, int length, int min, int max, FieldKind kind)
+    {
+        var mask = 0UL;
+        var index = 0;
+        while (true)
+        {
+            var first = min;
+            var last = max;
+            if (Unsafe.Add(ref field, index) == '*')
+            {
+                index++;
+            }
+            else
+            {
+                var value = ParseValue(ref field, ref index, length, kind);
+                if ((value < min) || (value > max))
+                {
+                    return value < 0 ? 0 : OutOfRange;
+                }
+
+                first = (int)value;
+                if (index == length)
+                {
+                    return mask | (1UL << first);
+                }
+
+                if (Unsafe.Add(ref field, index) == '-')
+                {
+                    index++;
+                    value = ParseValue(ref field, ref index, length, kind);
+                    if ((value < first) || (value > max))
+                    {
+                        return value < 0 ? 0 : OutOfRange;
+                    }
+
+                    last = (int)value;
+                }
+                else if (Unsafe.Add(ref field, index) != '/')
+                {
+                    last = first;
+                }
+            }
+
+            var step = 1;
+            if ((index < length) && (Unsafe.Add(ref field, index) == '/'))
+            {
+                index++;
+                var value = ParseValue(ref field, ref index, length, FieldKind.None);
+                if ((value <= 0) || (value > Int32.MaxValue))
+                {
+                    return 0;
+                }
+
+                step = (int)value;
+            }
+
+            mask |= BuildMask(first, last, step);
+            if (index == length)
+            {
+                return mask;
+            }
+
+            if ((Unsafe.Add(ref field, index) != ',') || (++index == length))
+            {
+                return 0;
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static long ParseValue(ref char field, ref int index, int length, FieldKind kind)
+    {
+        var start = index;
+        var value = 0L;
+        while (index < length)
+        {
+            var digit = Unsafe.Add(ref field, index) - '0';
+            if ((uint)digit > 9)
+            {
+                break;
+            }
+
+            if (value <= Int32.MaxValue)
+            {
+                value = (value * 10) + digit;
+            }
+
+            index++;
+        }
+
+        if (index == start)
+        {
+            value = ParseName(ref Unsafe.Add(ref field, index), length - index, kind);
+            index += 3;
+        }
+
+        return value;
+    }
+
+    private static int ParseName(ref char name, int length, FieldKind kind)
+    {
+        if ((kind is not (FieldKind.Month or FieldKind.DayOfWeek)) ||
+            (length < 3) ||
+            !Char.IsAsciiLetter(name) ||
+            !Char.IsAsciiLetter(Unsafe.Add(ref name, 1)) ||
+            !Char.IsAsciiLetter(Unsafe.Add(ref name, 2)) ||
+            ((length > 3) && Char.IsAsciiLetter(Unsafe.Add(ref name, 3))))
+        {
+            return -1;
+        }
+
+        var key = ((name | 0x20) << 16) | ((Unsafe.Add(ref name, 1) | 0x20) << 8) | (Unsafe.Add(ref name, 2) | 0x20);
+        return kind == FieldKind.Month ? GetMonth(key) : GetDayOfWeek(key);
     }
 
     private static int GetMonth(int key) =>
@@ -835,100 +815,22 @@ public sealed class CronExpression
         };
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static long ParseNumber(ReadOnlySpan<char> expression, ref int index)
-    {
-        var start = index;
-        var value = 0L;
-        while (index < expression.Length)
-        {
-            var digit = expression[index] - '0';
-            if ((uint)digit > 9)
-            {
-                break;
-            }
-
-            if (value <= Int32.MaxValue)
-            {
-                value = (value * 10) + digit;
-            }
-
-            index++;
-        }
-
-        return index == start ? -1 : value;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ulong BuildMask(int start, int end, int step)
     {
+        var range = (UInt64.MaxValue >> (63 - end)) & (UInt64.MaxValue << start);
         if (step == 1)
         {
-            return (UInt64.MaxValue >> (63 - end)) & (UInt64.MaxValue << start);
+            return range;
         }
 
-        var result = 0UL;
-        for (var i = start; i <= end; i += step)
+        var result = 1UL << start;
+        while (step < 64)
         {
-            result |= 1UL << i;
-
-            if (i > end - step)
-            {
-                break;
-            }
+            result |= result << step;
+            step <<= 1;
         }
 
-        return result;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static byte GetFlags(FieldShape minute, FieldShape hour, FieldShape dayOfMonth, FieldShape dayOfWeek)
-    {
-        var flags = (byte)0;
-        if (dayOfMonth != FieldShape.Wildcard)
-        {
-            flags |= DayOfMonthRestricted;
-        }
-
-        if (dayOfWeek != FieldShape.Wildcard)
-        {
-            flags |= DayOfWeekRestricted;
-        }
-
-        if ((minute != FieldShape.Other) || (hour != FieldShape.Other))
-        {
-            flags |= TimeWildcard;
-        }
-
-        return flags;
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static bool Fail(out ParseFailure failure, ParseError error, int fieldStart, string name, int min, int max)
-    {
-        failure = new ParseFailure(error, fieldStart, name, min, max);
-        return false;
-    }
-
-    private static ReadOnlySpan<char> GetField(ReadOnlySpan<char> expression, int fieldStart)
-    {
-        var end = fieldStart;
-        while ((end < expression.Length) && !IsSeparator(expression[end]))
-        {
-            end++;
-        }
-
-        return expression[fieldStart..end];
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static ulong NormalizeDayOfWeek(ulong mask)
-    {
-        if ((mask & (1UL << 7)) != 0)
-        {
-            mask = (mask & ~(1UL << 7)) | 1UL;
-        }
-
-        return mask;
+        return result & range;
     }
 
     //--------------------------------------------------------------------------------
@@ -962,20 +864,46 @@ public sealed class CronExpression
             return true;
         }
 
-        if ((localFlags & (DayOfMonthRestricted | DayOfWeekRestricted)) == (DayOfMonthRestricted | DayOfWeekRestricted))
+        var dayOfMonthMatched = (daysOfMonthMask & (1U << day)) != 0;
+        if ((localFlags & DayOfWeekRestricted) == 0)
         {
-            // When both are restricted, cron semantics treat them as an OR condition.
-            return ((daysOfMonthMask & (1U << day)) != 0) ||
-                   ((daysOfWeekMask & (1 << CalcDayOfWeek(year, month, day))) != 0);
+            return dayOfMonthMatched;
         }
 
-        // When only one side is restricted, only that condition is used
-        if ((localFlags & DayOfMonthRestricted) != 0)
+        // When both are restricted, cron semantics treat them as an OR condition unless either field starts with a wildcard
+        if (dayOfMonthMatched != ((localFlags & DayWildcard) != 0))
         {
-            return (daysOfMonthMask & (1U << day)) != 0;
+            return dayOfMonthMatched;
         }
 
         return (daysOfWeekMask & (1 << CalcDayOfWeek(year, month, day))) != 0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool AdvanceToNextDay(ref int year, ref int month, ref int day)
+    {
+        var mask = daysOfMonthMask;
+        if ((flags & DayOfWeekRestricted) != 0)
+        {
+            var weekMask = (uint)(((daysOfWeekMask * WeeklyRepeat) >> CalcDayOfWeek(year, month, 1)) << 1);
+            mask = (flags & DayWildcard) != 0 ? mask & weekMask : mask | weekMask;
+        }
+
+        day = FindNextBit(mask, day, DaysInMonth(year, month));
+        if (day > 0)
+        {
+            return true;
+        }
+
+        day = 1;
+        month++;
+        if (month > 12)
+        {
+            month = 1;
+            year++;
+        }
+
+        return false;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -988,11 +916,12 @@ public sealed class CronExpression
         }
 
         var monthOffset = Unsafe.Add(ref MemoryMarshal.GetReference(DayOfWeekTable), month - 1);
-        return (year + (year / 4) - (year / 100) + (year / 400) + monthOffset + day) % 7;
+        var y = (uint)year;
+        return (int)((y + (y / 4) - (y / 100) + (y / 400) + monthOffset + (uint)day) % 7);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool AdvanceToNextMonth(ref int year, ref int month, int maxYear)
+    private bool AdvanceToNextMonth(ref int year, ref int month)
     {
         // Prefer the next matching month within the same year
         var nextMonth = FindNextBit(monthsMask, month + 1, 12);
@@ -1004,7 +933,7 @@ public sealed class CronExpression
 
         // If no candidate exists in the current year, move to the next year and find the first matching month
         year++;
-        if (year >= maxYear)
+        if (year >= EndYear)
         {
             return false;
         }
@@ -1019,23 +948,29 @@ public sealed class CronExpression
         return true;
     }
 
-    private static (TimeSpan Early, TimeSpan Late) GetAmbiguousOffsets(TimeZoneInfo timeZone, DateTime time)
+    private static DateTimeOffset FindTransition(DateTimeOffset start, DateTimeOffset end, TimeZoneInfo timeZone)
     {
-        var offsets = timeZone.GetAmbiguousTimeOffsets(time);
-        return offsets[0] > offsets[1] ? (offsets[0], offsets[1]) : (offsets[1], offsets[0]);
-    }
-
-    private static DateTime GetTransitionEnd(TimeZoneInfo timeZone, DateTime time, bool ambiguous)
-    {
-        var end = new DateTime(time.Year, time.Month, time.Day, time.Hour, time.Minute, 0, DateTimeKind.Unspecified);
-        do
+        var offset = timeZone.GetUtcOffset(start);
+        var low = start.UtcTicks / TimeSpan.TicksPerMinute;
+        var high = (end.UtcTicks / TimeSpan.TicksPerMinute) + 1;
+        while (high - low > 1)
         {
-            end = end.AddMinutes(1);
+            var middle = (low + high) / 2;
+            if (timeZone.GetUtcOffset(new DateTimeOffset(middle * TimeSpan.TicksPerMinute, TimeSpan.Zero)) == offset)
+            {
+                low = middle;
+            }
+            else
+            {
+                high = middle;
+            }
         }
-        while (ambiguous ? timeZone.IsAmbiguousTime(end) : timeZone.IsInvalidTime(end));
 
-        return end;
+        return TimeZoneInfo.ConvertTime(new DateTimeOffset(high * TimeSpan.TicksPerMinute, TimeSpan.Zero), timeZone);
     }
+
+    private static DateTimeOffset MoveUtc(DateTimeOffset time, long ticks) =>
+        new(Math.Clamp(time.UtcTicks + ticks, DateTime.MinValue.Ticks, DateTime.MaxValue.Ticks), TimeSpan.Zero);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void AdjustDay(ref int year, ref int month, ref int day)
@@ -1061,7 +996,7 @@ public sealed class CronExpression
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int FindNextBit(ulong mask, int startBit, int maxBit)
     {
-        var filteredMask = mask & ~((1UL << startBit) - 1);
+        var filteredMask = mask & (UInt64.MaxValue << startBit);
         if (filteredMask == 0)
         {
             return -1;
@@ -1074,7 +1009,7 @@ public sealed class CronExpression
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int FindNextBit(uint mask, int startBit, int maxBit)
     {
-        var filteredMask = mask & ~((1U << startBit) - 1U);
+        var filteredMask = mask & (UInt32.MaxValue << startBit);
         if (filteredMask == 0)
         {
             return -1;
@@ -1084,28 +1019,17 @@ public sealed class CronExpression
         return position <= maxBit ? position : -1;
     }
 
-    private enum FieldShape
-    {
-        Other,
-        StartsWithWildcard,
-        Wildcard
-    }
-
-    private enum FieldNames
+    private enum FieldKind
     {
         None,
+        Macro,
+        Second,
+        Minute,
+        Hour,
+        DayOfMonth,
         Month,
         DayOfWeek
     }
 
-    private enum ParseError
-    {
-        None,
-        FieldCount,
-        InvalidField,
-        ValueOutOfRange,
-        Macro
-    }
-
-    private readonly record struct ParseFailure(ParseError Error, int FieldStart, string Name, int Min, int Max);
+    private readonly record struct ParseFailure(FieldKind Kind, (int Start, int Length) Field, bool IsOutOfRange, int Min, int Max);
 }

@@ -1,7 +1,6 @@
 namespace Mofucat.JobScheduler.DependencyInjection;
 
 using System.Diagnostics.CodeAnalysis;
-using System.Linq;
 
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -25,14 +24,44 @@ public sealed class JobSchedulerOptions
     {
         ValidateRegistration(expression, name, maxCatchUp, timeout);
 
-        var existing = services.FirstOrDefault(static descriptor => !descriptor.IsKeyedService && (descriptor.ServiceType == typeof(T)));
-        if ((existing is not null) && (existing.Lifetime == ServiceLifetime.Scoped))
+        var descriptor = FindDescriptor(typeof(T));
+        ThrowIfScoped(descriptor);
+        if (descriptor is null)
         {
-            throw new InvalidOperationException($"Job type is already registered as Scoped. UseJob<T>() resolves from the root provider; use UseScopedJob<T>() instead. type=[{typeof(T)}]");
+            services.AddSingleton<T>();
         }
 
-        services.TryAddSingleton<T>();
-        registry.Jobs.Add(new JobRegistration(name, expression, static serviceProvider => serviceProvider.GetRequiredService<T>(), misfirePolicy, maxCatchUp, timeZone, concurrencyPolicy, timeout));
+        registry.Jobs.Add(new JobRegistration(name, expression, ResolveJob<T>, misfirePolicy, maxCatchUp, timeZone, concurrencyPolicy, timeout));
+    }
+
+    private T ResolveJob<T>(IServiceProvider serviceProvider)
+        where T : class, ISchedulerJob
+    {
+        ThrowIfScoped(FindDescriptor(typeof(T)));
+
+        return serviceProvider.GetRequiredService<T>();
+    }
+
+    private ServiceDescriptor? FindDescriptor(Type jobType)
+    {
+        for (var i = services.Count - 1; i >= 0; i--)
+        {
+            var descriptor = services[i];
+            if ((descriptor.ServiceType == jobType) && !descriptor.IsKeyedService)
+            {
+                return descriptor;
+            }
+        }
+
+        return null;
+    }
+
+    private static void ThrowIfScoped(ServiceDescriptor? descriptor)
+    {
+        if (descriptor?.Lifetime == ServiceLifetime.Scoped)
+        {
+            throw new InvalidOperationException($"Job type is already registered as Scoped. UseJob<T>() resolves from the root provider; use UseScopedJob<T>() instead. type=[{descriptor.ServiceType}]");
+        }
     }
 
     public void UseScopedJob<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] T>(string expression, string? name = null, MisfirePolicy misfirePolicy = MisfirePolicy.CatchUp, int maxCatchUp = 0, TimeZoneInfo? timeZone = null, ConcurrencyPolicy concurrencyPolicy = ConcurrencyPolicy.Allow, TimeSpan? timeout = null)
@@ -44,8 +73,6 @@ public sealed class JobSchedulerOptions
         registry.Jobs.Add(new JobRegistration(name, expression, static serviceProvider => new ScopedJobAdapter(serviceProvider, typeof(T)), misfirePolicy, maxCatchUp, timeZone, concurrencyPolicy, timeout));
     }
 
-    [RequiresDynamicCode("Type-based DI registration requires dynamic code. Use the generic UseScopedJob<T>() overload instead.")]
-    [RequiresUnreferencedCode("Type-based DI registration may not be compatible with trimming. Use the generic UseScopedJob<T>() overload instead.")]
     public void UseScopedJob(string expression, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] Type jobType, string? name = null, MisfirePolicy misfirePolicy = MisfirePolicy.CatchUp, int maxCatchUp = 0, TimeZoneInfo? timeZone = null, ConcurrencyPolicy concurrencyPolicy = ConcurrencyPolicy.Allow, TimeSpan? timeout = null)
     {
         ValidateRegistration(expression, name, maxCatchUp, timeout);

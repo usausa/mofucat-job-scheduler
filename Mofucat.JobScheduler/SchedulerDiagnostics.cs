@@ -47,15 +47,22 @@ internal static class SchedulerDiagnostics
 #pragma warning restore CA1031
     }
 
-    public static void RecordExecution(Activity? activity, string? jobName, TimeSpan duration, Exception? exception)
+    public static void RecordExecution(Activity? activity, string? jobName, TimeSpan duration, Exception? exception, bool canceled)
     {
 #pragma warning disable CA1031
-        if ((activity is not null) && (exception is not null))
+        if (activity is not null)
         {
             try
             {
-                activity.SetStatus(ActivityStatusCode.Error, exception.Message);
-                activity.AddException(exception);
+                if (exception is not null)
+                {
+                    activity.SetStatus(ActivityStatusCode.Error, exception.Message);
+                    activity.AddException(exception);
+                }
+                else if (canceled)
+                {
+                    activity.SetTag("job.canceled", true);
+                }
             }
             catch
             {
@@ -76,6 +83,10 @@ internal static class SchedulerDiagnostics
                 if (exception is not null)
                 {
                     tags.Add("error.type", exception.GetType().FullName);
+                }
+                else if (canceled)
+                {
+                    tags.Add("job.canceled", true);
                 }
 
                 DurationHistogram.Record(duration.TotalSeconds, tags);

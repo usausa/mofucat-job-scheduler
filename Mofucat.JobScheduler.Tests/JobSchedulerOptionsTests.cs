@@ -50,6 +50,60 @@ public sealed class JobSchedulerOptionsTests
     }
 
     [Fact]
+    public void UseJobWhenInstanceIsAlreadyRegisteredThenKeepsInstance()
+    {
+        var job = new NopJob();
+        var services = new ServiceCollection();
+        services.AddSingleton(job);
+
+        services.AddJobSchedulerService(static options => options.UseJob<NopJob>("*/1 * * * *"));
+
+        var provider = services.BuildServiceProvider();
+
+        Assert.Same(job, provider.GetRequiredService<NopJob>());
+    }
+
+    [Fact]
+    public void UseJobWhenTypeIsRegisteredAsKeyedThenRegistersJobType()
+    {
+        var services = new ServiceCollection();
+        services.AddKeyedScoped<NopJob>("sample");
+
+        services.AddJobSchedulerService(static options => options.UseJob<NopJob>("*/1 * * * *"));
+
+        var provider = services.BuildServiceProvider();
+
+        Assert.NotNull(provider.GetService<NopJob>());
+    }
+
+    [Fact]
+    public void UseJobWhenLastRegistrationIsScopedThenThrowsInvalidOperationException()
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton<NopJob>();
+        services.AddScoped<NopJob>();
+
+        var exception = Assert.Throws<InvalidOperationException>(
+            () => services.AddJobSchedulerService(static options => options.UseJob<NopJob>("*/1 * * * *")));
+
+        Assert.Contains("UseScopedJob", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void UseJobWhenLastRegistrationIsSingletonThenDoesNotThrow()
+    {
+        var services = new ServiceCollection();
+        services.AddScoped<NopJob>();
+        services.AddSingleton<NopJob>();
+
+        services.AddJobSchedulerService(static options => options.UseJob<NopJob>("*/1 * * * *"));
+
+        var provider = services.BuildServiceProvider();
+
+        Assert.NotNull(provider.GetService<NopJob>());
+    }
+
+    [Fact]
     public void UseScopedJobWhenNameIsAlreadyRegisteredThenThrowsArgumentException()
     {
         var services = new ServiceCollection();

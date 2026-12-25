@@ -240,6 +240,30 @@ public sealed class JobSchedulerTests
     }
 
     [Fact]
+    public async Task NextExecutionTimeWhenSchedulerIsStoppedThenReturnsNullUntilRestarted()
+    {
+        // Arrange
+        var timeProvider = new ManualTimeProvider(new DateTimeOffset(2026, 4, 26, 10, 7, 5, TimeSpan.Zero));
+#pragma warning disable CA2007
+        await using var scheduler = new JobScheduler(timeProvider);
+#pragma warning restore CA2007
+        var handle = scheduler.AddJob("*/10 * * * * *", new NopJob(), "sample");
+        await scheduler.StartAsync();
+
+        // Act
+        await scheduler.StopAsync(TestContext.Current.CancellationToken);
+
+        // Assert
+        Assert.Null(handle.NextExecutionTime);
+
+        await scheduler.StartAsync();
+
+        Assert.Equal(new DateTimeOffset(2026, 4, 26, 10, 7, 10, TimeSpan.Zero), handle.NextExecutionTime);
+
+        await scheduler.StopAsync(TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
     public async Task AddJobWhenUsingMinuteScheduleThenJobDoesNotRepeatWithoutTimeAdvancing()
     {
         // Arrange

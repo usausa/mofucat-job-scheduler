@@ -58,6 +58,67 @@ public sealed class SchedulerHostedServiceTests
     }
 
     [Fact]
+    public async Task StartAsyncWhenJobHasNoNextExecutionThenLogsWarning()
+    {
+        var services = new ServiceCollection();
+        var sink = new LogSink();
+        services.AddSingleton(sink);
+        services.AddSingleton(typeof(ILogger<>), typeof(CapturingLogger<>));
+        services.AddJobSchedulerService(static options =>
+        {
+            options.UseJob("0 0 29 2 *", new NopJob(), "leap");
+            options.UseJob("0 0 31 2 *", new NopJob(), "never");
+        });
+#pragma warning disable CA2007
+        await using var provider = services.BuildServiceProvider();
+#pragma warning restore CA2007
+        var hostedService = provider.GetServices<IHostedService>().OfType<SchedulerHostedService>().Single();
+
+        await hostedService.StartAsync(CancellationToken.None);
+        await hostedService.StopAsync(CancellationToken.None);
+
+        Assert.Equal(["Scheduler started.", "Scheduler job has no next execution. jobName=[never], expression=[0 0 31 2 *]", "Scheduler stopped."], sink.Messages);
+    }
+
+    [Fact]
+    public async Task StartAsyncWhenJobIsPausedThenDoesNotLogWarning()
+    {
+        var services = new ServiceCollection();
+        var sink = new LogSink();
+        services.AddSingleton(sink);
+        services.AddSingleton(typeof(ILogger<>), typeof(CapturingLogger<>));
+        services.AddJobSchedulerService(static _ => { });
+#pragma warning disable CA2007
+        await using var provider = services.BuildServiceProvider();
+#pragma warning restore CA2007
+        var hostedService = provider.GetServices<IHostedService>().OfType<SchedulerHostedService>().Single();
+        var scheduler = provider.GetRequiredService<JobScheduler>();
+        scheduler.AddJob("0 3 * * *", new NopJob(), "sample").Pause();
+
+        await hostedService.StartAsync(CancellationToken.None);
+        await hostedService.StopAsync(CancellationToken.None);
+
+        Assert.Equal(["Scheduler started.", "Scheduler stopped."], sink.Messages);
+    }
+
+    [Fact]
+    public async Task StartAsyncWhenJobTypeIsRegisteredAsScopedLaterThenThrowsInvalidOperationException()
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddJobSchedulerService(static options => options.UseJob<NopJob>("*/1 * * * *"));
+        services.AddScoped<NopJob>();
+#pragma warning disable CA2007
+        await using var provider = services.BuildServiceProvider();
+#pragma warning restore CA2007
+        var hostedService = provider.GetServices<IHostedService>().OfType<SchedulerHostedService>().Single();
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => hostedService.StartAsync(CancellationToken.None));
+
+        Assert.Contains("UseScopedJob", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task StartAsyncWhenJobHasTimeZoneThenSchedulesInThatTimeZone()
     {
         var services = new ServiceCollection();

@@ -28,6 +28,7 @@ public sealed class JobExecutionTests
         var exception = Assert.IsType<TimeoutException>(error.Exception);
         Assert.IsAssignableFrom<OperationCanceledException>(exception.InnerException);
         Assert.Same(exception, handle.LastExecution?.Exception);
+        Assert.False(handle.LastExecution?.Canceled);
 
         await scheduler.StopAsync(TestContext.Current.CancellationToken);
     }
@@ -55,7 +56,7 @@ public sealed class JobExecutionTests
     }
 
     [Fact]
-    public async Task TimeoutWhenSchedulerStopsDuringExecutionThenDoesNotReportError()
+    public async Task TimeoutWhenSchedulerStopsDuringExecutionThenReportsCanceledWithoutError()
     {
         using var cancellationTokenSource = CreateCancellationTokenSource();
         var timeProvider = new ManualTimeProvider(new DateTimeOffset(2026, 4, 26, 10, 7, 5, TimeSpan.Zero));
@@ -77,7 +78,9 @@ public sealed class JobExecutionTests
 
         Assert.True(stopped);
         Assert.False(errorSource.Task.IsCompleted);
+        Assert.True(completed.Canceled);
         Assert.Null(completed.Exception);
+        Assert.True(handle.LastExecution?.Canceled);
         Assert.Null(handle.LastExecution?.Exception);
     }
 
@@ -152,6 +155,7 @@ public sealed class JobExecutionTests
         Assert.Equal(new DateTimeOffset(2026, 4, 26, 10, 7, 5, TimeSpan.Zero), completed.Time);
         Assert.Equal(TimeSpan.FromSeconds(2), completed.Duration);
         Assert.Null(completed.Exception);
+        Assert.False(completed.Canceled);
 
         await scheduler.StopAsync(TestContext.Current.CancellationToken);
     }
@@ -176,8 +180,119 @@ public sealed class JobExecutionTests
         var completed = await completedSource.Task.WaitAsync(cancellationTokenSource.Token);
 
         Assert.Same(error.Exception, completed.Exception);
+        Assert.False(completed.Canceled);
 
         await scheduler.StopAsync(TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
+    public async Task JobCompletedWhenJobThrowsOwnOperationCanceledExceptionThenReportsFailure()
+    {
+        using var cancellationTokenSource = CreateCancellationTokenSource();
+        var timeProvider = new ManualTimeProvider(new DateTimeOffset(2026, 4, 26, 10, 7, 5, TimeSpan.Zero));
+#pragma warning disable CA2007
+        await using var scheduler = new JobScheduler(timeProvider);
+#pragma warning restore CA2007
+        var handle = scheduler.AddJob("0 3 * * *", new CancelingJob(), "daily");
+        var completedSource = new TaskCompletionSource<JobCompletedEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+        scheduler.JobCompleted += (_, arguments) => completedSource.TrySetResult(arguments);
+        await scheduler.StartAsync();
+
+        handle.Trigger();
+        var completed = await completedSource.Task.WaitAsync(cancellationTokenSource.Token);
+
+        Assert.IsType<OperationCanceledException>(completed.Exception);
+        Assert.False(completed.Canceled);
+        Assert.Same(completed.Exception, handle.LastExecution?.Exception);
+        Assert.False(handle.LastExecution?.Canceled);
+
+        await scheduler.StopAsync(TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
+    public async Task StopAsyncWhenJobIsCanceledThenReportsCanceledWithoutError()
+    {
+        using var cancellationTokenSource = CreateCancellationTokenSource();
+        var timeProvider = new ManualTimeProvider(new DateTimeOffset(2026, 4, 26, 10, 7, 5, TimeSpan.Zero));
+#pragma warning disable CA2007
+        await using var scheduler = new JobScheduler(timeProvider);
+#pragma warning restore CA2007
+        var job = new LongRunningJob();
+        var handle = scheduler.AddJob("0 3 * * *", job, "daily");
+        var errorSource = new TaskCompletionSource<JobErrorEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completedSource = new TaskCompletionSource<JobCompletedEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+        scheduler.JobError += (_, arguments) => errorSource.TrySetResult(arguments);
+        scheduler.JobCompleted += (_, arguments) => completedSource.TrySetResult(arguments);
+        await scheduler.StartAsync();
+
+        handle.Trigger();
+        await job.WaitForExecutionsAsync(1, cancellationTokenSource.Token);
+        await scheduler.StopAsync(cancellationTokenSource.Token);
+        var completed = await completedSource.Task.WaitAsync(cancellationTokenSource.Token);
+
+        Assert.False(errorSource.Task.IsCompleted);
+        Assert.True(completed.Canceled);
+        Assert.Null(completed.Exception);
+        Assert.True(handle.LastExecution?.Canceled);
+        Assert.Null(handle.LastExecution?.Exception);
+    }
+
+    [Fact]
+    public async Task StopAsyncWhenJobRunsToCompletionThenReportsSuccess()
+    {
+        using var cancellationTokenSource = CreateCancellationTokenSource();
+        var timeProvider = new ManualTimeProvider(new DateTimeOffset(2026, 4, 26, 10, 7, 5, TimeSpan.Zero));
+#pragma warning disable CA2007
+        await using var scheduler = new JobScheduler(timeProvider);
+#pragma warning restore CA2007
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var job = new GateJob(_ => new ValueTask(gate.Task));
+        var handle = scheduler.AddJob("0 3 * * *", job, "daily");
+        var completedSource = new TaskCompletionSource<JobCompletedEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+        scheduler.JobCompleted += (_, arguments) => completedSource.TrySetResult(arguments);
+        await scheduler.StartAsync();
+
+        handle.Trigger();
+        await job.Started.WaitAsync(cancellationTokenSource.Token);
+        var stopTask = scheduler.StopAsync(cancellationTokenSource.Token);
+        gate.SetResult();
+        await stopTask.ConfigureAwait(true);
+        var completed = await completedSource.Task.WaitAsync(cancellationTokenSource.Token);
+
+        Assert.False(completed.Canceled);
+        Assert.Null(completed.Exception);
+        Assert.False(handle.LastExecution?.Canceled);
+    }
+
+    [Fact]
+    public async Task StopAsyncWhenJobFailsDuringStopThenReportsFailure()
+    {
+        using var cancellationTokenSource = CreateCancellationTokenSource();
+        var timeProvider = new ManualTimeProvider(new DateTimeOffset(2026, 4, 26, 10, 7, 5, TimeSpan.Zero));
+#pragma warning disable CA2007
+        await using var scheduler = new JobScheduler(timeProvider);
+#pragma warning restore CA2007
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var job = new GateJob(_ => new ValueTask(gate.Task));
+        var handle = scheduler.AddJob("0 3 * * *", job, "daily");
+        var errorSource = new TaskCompletionSource<JobErrorEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completedSource = new TaskCompletionSource<JobCompletedEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+        scheduler.JobError += (_, arguments) => errorSource.TrySetResult(arguments);
+        scheduler.JobCompleted += (_, arguments) => completedSource.TrySetResult(arguments);
+        await scheduler.StartAsync();
+
+        handle.Trigger();
+        await job.Started.WaitAsync(cancellationTokenSource.Token);
+        var stopTask = scheduler.StopAsync(cancellationTokenSource.Token);
+        gate.SetException(new InvalidOperationException("job error"));
+        await stopTask.ConfigureAwait(true);
+        var error = await errorSource.Task.WaitAsync(cancellationTokenSource.Token);
+        var completed = await completedSource.Task.WaitAsync(cancellationTokenSource.Token);
+
+        Assert.IsType<InvalidOperationException>(completed.Exception);
+        Assert.Same(error.Exception, completed.Exception);
+        Assert.False(completed.Canceled);
+        Assert.False(handle.LastExecution?.Canceled);
     }
 
     [Fact]

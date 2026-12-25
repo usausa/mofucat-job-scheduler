@@ -37,6 +37,7 @@ public sealed class SchedulerDiagnosticsTests
         Assert.Null(activity.ParentId);
         Assert.Same(activity, current.Value);
         Assert.Equal(ActivityStatusCode.Unset, activity.Status);
+        Assert.Null(activity.GetTagItem("job.canceled"));
 
         await scheduler.StopAsync(TestContext.Current.CancellationToken);
     }
@@ -65,24 +66,61 @@ public sealed class SchedulerDiagnosticsTests
     }
 
     [Fact]
+    public async Task ExecuteWhenSchedulerStopsDuringExecutionThenRecordsCanceledTagWithoutError()
+    {
+        using var cancellationTokenSource = CreateCancellationTokenSource();
+        var jobName = CreateJobName();
+        var stopped = new TaskCompletionSource<Activity>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var recorded = new TaskCompletionSource<KeyValuePair<string, object?>[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var activityListener = CreateActivityListener(jobName, stopped);
+        using var meterListener = CreateMeterListener();
+        meterListener.SetMeasurementEventCallback<double>((_, _, tags, _) =>
+        {
+            if (FindTag(tags, "job.name") == jobName)
+            {
+                recorded.TrySetResult(tags.ToArray());
+            }
+        });
+        meterListener.Start();
+        var timeProvider = new ManualTimeProvider(new DateTimeOffset(2026, 4, 26, 10, 7, 5, TimeSpan.Zero));
+#pragma warning disable CA2007
+        await using var scheduler = new JobScheduler(timeProvider);
+#pragma warning restore CA2007
+        var job = new LongRunningJob();
+        var handle = scheduler.AddJob("0 3 * * *", job, jobName);
+        await scheduler.StartAsync();
+
+        handle.Trigger();
+        await job.WaitForExecutionsAsync(1, cancellationTokenSource.Token);
+        await scheduler.StopAsync(cancellationTokenSource.Token);
+        var activity = await stopped.Task.WaitAsync(cancellationTokenSource.Token);
+        var durationTags = await recorded.Task.WaitAsync(cancellationTokenSource.Token);
+
+        Assert.Equal(true, activity.GetTagItem("job.canceled"));
+        Assert.Equal(ActivityStatusCode.Unset, activity.Status);
+        Assert.Empty(activity.Events);
+        Assert.Equal([new("job.name", jobName), new("job.canceled", true)], durationTags);
+    }
+
+    [Fact]
     public async Task ExecuteWhenMeterListenerIsRegisteredThenRecordsDurationAndErrorType()
     {
         using var cancellationTokenSource = CreateCancellationTokenSource();
         var successName = CreateJobName();
         var failureName = CreateJobName();
-        var success = new TaskCompletionSource<(double Value, string? ErrorType)>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var failure = new TaskCompletionSource<(double Value, string? ErrorType)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var success = new TaskCompletionSource<(double Value, KeyValuePair<string, object?>[] Tags)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failure = new TaskCompletionSource<(double Value, KeyValuePair<string, object?>[] Tags)>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var listener = CreateMeterListener();
         listener.SetMeasurementEventCallback<double>((_, value, tags, _) =>
         {
             var jobName = FindTag(tags, "job.name");
             if (jobName == successName)
             {
-                success.TrySetResult((value, FindTag(tags, "error.type")));
+                success.TrySetResult((value, tags.ToArray()));
             }
             else if (jobName == failureName)
             {
-                failure.TrySetResult((value, FindTag(tags, "error.type")));
+                failure.TrySetResult((value, tags.ToArray()));
             }
         });
         listener.Start();
@@ -100,12 +138,12 @@ public sealed class SchedulerDiagnosticsTests
         await timeProvider.AdvanceAsync(TimeSpan.FromSeconds(2), cancellationTokenSource.Token);
         job.Release();
         failureHandle.Trigger();
-        var (successValue, successErrorType) = await success.Task.WaitAsync(cancellationTokenSource.Token);
-        var (_, failureErrorType) = await failure.Task.WaitAsync(cancellationTokenSource.Token);
+        var (successValue, successTags) = await success.Task.WaitAsync(cancellationTokenSource.Token);
+        var (_, failureTags) = await failure.Task.WaitAsync(cancellationTokenSource.Token);
 
         Assert.Equal(2d, successValue);
-        Assert.Null(successErrorType);
-        Assert.Equal("System.InvalidOperationException", failureErrorType);
+        Assert.Equal([new("job.name", successName)], successTags);
+        Assert.Equal([new("job.name", failureName), new("error.type", "System.InvalidOperationException")], failureTags);
 
         await scheduler.StopAsync(TestContext.Current.CancellationToken);
     }

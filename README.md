@@ -209,13 +209,14 @@ if (handle.LastExecution is { } last)
 | `Trigger()` | Requests a run now, also while paused. The time passed to `ExecuteAsync` is the current time, and `ConcurrencyPolicy` applies when the run starts, so a skipped run still returns `true`. |
 | `State` | `Scheduled`, `Paused`, or `Removed`. |
 | `IsRunning` | Whether an execution is in progress. This is independent of `State`: pausing or removing a job does not stop a running execution. |
-| `LastExecution` | Time passed to `ExecuteAsync`, duration, and exception (`null` on success) of the last completed execution. |
+| `NextExecutionTime` | Next scheduled time. `null` if there is none or the scheduler is not running. |
+| `LastExecution` | Time passed to `ExecuteAsync`, duration, exception (`null` unless failed), and `Canceled` of the last completed execution. |
 
 `Pause()` and `Resume()` return `false` when they have no effect, and `Trigger()` returns `false` when the scheduler is not running; all three return `false` for a removed job.
 
 ## Events
 
-`JobError` is raised when an execution fails. `JobCompleted` is raised after every execution with the time passed to `ExecuteAsync`, the duration, and the exception reported to `JobError` (`null` otherwise). Cancellation by `StopAsync` is not reported as an error. Handlers can run on the scheduler loop, so keep them short and do not wait for `StopAsync` in them.
+`JobError` is raised when an execution fails. `JobCompleted` is raised after every execution with the time passed to `ExecuteAsync`, the duration, and the exception reported to `JobError` (`null` otherwise). Cancellation by `StopAsync` is reported as `Canceled`, not as an error. Handlers can run on the scheduler loop, so keep them short and do not wait for `StopAsync` in them.
 
 ```csharp
 scheduler.JobError += static (_, e) => Console.WriteLine($"{e.JobName} failed: {e.Exception.Message}");
@@ -228,8 +229,8 @@ The scheduler publishes an `ActivitySource` and a `Meter` named `Mofucat.JobSche
 
 | Name | Kind | Tags |
 |---|---|---|
-| `ExecuteJob` | Root activity for each execution, with error status on failure | `job.name` |
-| `scheduler.job.duration` | Histogram of execution duration in seconds | `job.name`, `error.type` on failure |
+| `ExecuteJob` | Root activity for each execution, with error status on failure | `job.name`, `job.canceled` on cancellation |
+| `scheduler.job.duration` | Histogram of execution duration in seconds | `job.name`, `error.type` on failure, `job.canceled` on cancellation |
 | `scheduler.job.skipped` | Counter of executions skipped by `ConcurrencyPolicy.Skip` | `job.name` |
 
 `job.name` is set only for jobs registered with a name.
@@ -243,6 +244,10 @@ builder.Services.AddOpenTelemetry()
 ## Cron expression
 
 An expression has 5 fields (`minute hour day-of-month month day-of-week`) or 6 fields with a leading `second` field. Each field accepts `*`, values, ranges (`1-5`), steps (`*/15`, `1-30/5`) and lists (`1,15,30`). The month and day-of-week fields also accept names (`JAN`–`DEC`, `SUN`–`SAT`, case-insensitive), including in ranges and lists (`MON-FRI`).
+
+As in cron on Linux, a job fires on days that match either the day-of-month or day-of-week field (`0 0 1,15 * FRI`), or both if either field starts with `*` (`0 0 */2 * MON`).
+
+An expression that matches no date (`0 0 31 2 *`) is accepted but never fires; the hosted service logs a warning at startup.
 
 The following macros are supported:
 

@@ -46,6 +46,17 @@ public sealed class SchedulerHostedService : IHostedService
         await scheduler.StartAsync().ConfigureAwait(false);
 
         log.InfoSchedulerStarted();
+
+        var handles = scheduler.JobHandles;
+        // ReSharper disable once ForCanBeConvertedToForeach
+        for (var i = 0; i < handles.Count; i++)
+        {
+            var handle = handles[i];
+            if ((handle.NextExecutionTime is null) && (handle.State != JobState.Paused))
+            {
+                log.WarnSchedulerJobNoNextExecution(handle.Name, handle.CronExpression);
+            }
+        }
     }
 
     public async Task StopAsync(CancellationToken cancellationToken)
